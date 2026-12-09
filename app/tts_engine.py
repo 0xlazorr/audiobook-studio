@@ -6,11 +6,14 @@ and lossless audio chapter assembly.
 import os
 import re
 import json
+import uuid
+import shutil
 import hashlib
 import asyncio
 import subprocess
 from typing import List, Optional, Callable, Dict, Any, Tuple
 import edge_tts
+from app.audiobook_builder import AudiobookBuilder
 
 
 def prepare_natural_text(text: str, title: Optional[str] = None) -> str:
@@ -181,7 +184,7 @@ class TTSEngine:
 
         # Multi-chunk synthesis
         chunk_files = []
-        temp_dir = os.path.join(self.cache_dir, f"tmp_ch_{chapter_index}_{os.getpid()}")
+        temp_dir = os.path.join(self.cache_dir, f"tmp_ch_{chapter_index}_{uuid.uuid4().hex[:8]}")
         os.makedirs(temp_dir, exist_ok=True)
 
         try:
@@ -206,35 +209,31 @@ class TTSEngine:
             if progress_callback:
                 progress_callback(0.95, f"Merging audio segments for '{title}'...")
 
-            concat_list_file = os.path.join(temp_dir, "concat_list.txt")
-            with open(concat_list_file, "w", encoding="utf-8") as f:
-                for cp in chunk_files:
-                    f.write(f"file '{cp}'\n")
+            def _concat_chunks():
+                if shutil.which("ffmpeg"):
+                    concat_list_file = os.path.join(temp_dir, "concat_list.txt")
+                    with open(concat_list_file, "w", encoding="utf-8") as f:
+                        for cp in chunk_files:
+                            escaped_cp = cp.replace("'", "'\\''")
+                            f.write(f"file '{escaped_cp}'\n")
 
-            cmd = [
-                "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-                "-i", concat_list_file, "-c", "copy", output_file
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"FFmpeg concat failed: {res.stderr}")
+                    cmd = [
+                        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                        "-i", concat_list_file, "-c", "copy", output_file
+                    ]
+                    try:
+                        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                        if res.returncode == 0:
+                            return
+                    except Exception:
+                        pass
+                AudiobookBuilder._merge_chapters_python(chunk_files, output_file)
+
+            await asyncio.to_thread(_concat_chunks)
 
             if progress_callback:
                 progress_callback(1.0, f"Completed '{title}'")
 
             return output_file
         finally:
-            for cf in chunk_files:
-                try:
-                    if os.path.exists(cf):
-                        os.remove(cf)
-                except Exception:
-                    pass
-            try:
-                concat_txt = os.path.join(temp_dir, "concat_list.txt")
-                if os.path.exists(concat_txt):
-                    os.remove(concat_txt)
-                if os.path.exists(temp_dir):
-                    os.rmdir(temp_dir)
-            except Exception:
-                pass
+            shutil.rmtree(temp_dir, ignore_errors=True)

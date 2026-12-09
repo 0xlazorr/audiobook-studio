@@ -60,13 +60,19 @@ def purge_old_files(max_age_hours: int = FILE_RETENTION_HOURS) -> Tuple[int, flo
     return deleted_files, mb_freed
 
 
-async def periodic_cleanup_loop():
+async def periodic_cleanup_loop(on_cleanup=None):
     """Background task that runs the cleanup check at regular intervals."""
-    while True:
-        try:
-            purge_old_files(FILE_RETENTION_HOURS)
-        except Exception as e:
-            print(f"[Storage Cleanup] Error during routine cleanup: {e}")
-        
-        # Sleep for the configured interval
-        await asyncio.sleep(CLEANUP_INTERVAL_MINUTES * 60)
+    interval_seconds = max(60, CLEANUP_INTERVAL_MINUTES * 60)
+    try:
+        while True:
+            try:
+                purge_old_files(FILE_RETENTION_HOURS)
+                if on_cleanup is not None:
+                    on_cleanup()
+            except Exception as e:
+                print(f"[Storage Cleanup] Error during routine cleanup: {e}")
+
+            # Sleep for the configured interval
+            await asyncio.sleep(interval_seconds)
+    except asyncio.CancelledError:
+        return

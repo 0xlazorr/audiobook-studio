@@ -127,6 +127,17 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  let activePollTimer = null;
+
   // -------------------------------------------------------------
   // Theme Management (Light / Kindle Dark Mode)
   // -------------------------------------------------------------
@@ -421,7 +432,10 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     if (matching.length === 0) {
-      drawerTOCList.innerHTML = `<div class="p-6 text-center text-xs text-stone-400">No chapters match "${filter}"</div>`;
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "p-6 text-center text-xs text-stone-400";
+      emptyEl.textContent = `No chapters match "${filter}"`;
+      drawerTOCList.appendChild(emptyEl);
       return;
     }
 
@@ -435,10 +449,10 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="flex items-center space-x-3 truncate">
           <span class="w-6 h-6 rounded-md font-mono text-[11px] font-bold flex items-center justify-center flex-shrink-0 ${
             isActive ? "bg-amber-600 text-white" : "bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300"
-          }">${ch.index}</span>
+          }">${Number(ch.index)}</span>
           <div class="truncate">
-            <div class="font-medium text-stone-900 dark:text-stone-100 truncate">${ch.title}</div>
-            <div class="text-[10px] text-stone-400 font-sans">${ch.word_count.toLocaleString()} words · ~${ch.duration_min} min</div>
+            <div class="font-medium text-stone-900 dark:text-stone-100 truncate">${escapeHtml(ch.title)}</div>
+            <div class="text-[10px] text-stone-400 font-sans">${Number(ch.word_count).toLocaleString()} words · ~${escapeHtml(ch.duration_min)} min</div>
           </div>
         </div>
         ${isActive ? '<span class="text-[10px] font-semibold text-amber-700 dark:text-amber-400 bg-amber-100 dark:bg-amber-950/60 px-2 py-0.5 rounded-full flex-shrink-0">Reading</span>' : ''}
@@ -711,9 +725,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const item = document.createElement("label");
         item.className = "flex items-center space-x-2.5 p-1.5 rounded hover:bg-stone-200/50 dark:hover:bg-stone-700/50 cursor-pointer";
         item.innerHTML = `
-          <input type="checkbox" class="export-ch-check text-stone-900 rounded focus:ring-stone-800" value="${ch.index}" checked>
-          <span class="text-stone-800 dark:text-stone-200 truncate flex-1 font-medium">${ch.title}</span>
-          <span class="text-stone-400 text-[10px] flex-shrink-0">${ch.word_count.toLocaleString()} words &middot; ~${ch.duration_min} min</span>
+          <input type="checkbox" class="export-ch-check text-stone-900 rounded focus:ring-stone-800" value="${Number(ch.index)}" checked>
+          <span class="text-stone-800 dark:text-stone-200 truncate flex-1 font-medium">${escapeHtml(ch.title)}</span>
+          <span class="text-stone-400 text-[10px] flex-shrink-0">${Number(ch.word_count).toLocaleString()} words &middot; ~${escapeHtml(ch.duration_min)} min</span>
         `;
         exportCustomChapterList.appendChild(item);
       });
@@ -826,10 +840,34 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function pollStatus(jobId) {
+    if (activePollTimer !== null) {
+      clearInterval(activePollTimer);
+      activePollTimer = null;
+    }
+    let consecutiveErrors = 0;
+    const maxConsecutiveErrors = 10;
+
     const timer = setInterval(async () => {
       try {
-        const res = await fetch(`/api/audiobook-status/${jobId}`);
-        if (!res.ok) return;
+        const res = await fetch(`/api/audiobook-status/${encodeURIComponent(jobId)}`);
+        if (res.status === 404) {
+          clearInterval(timer);
+          activePollTimer = null;
+          fullAudiobookProgressCard.classList.add("hidden");
+          if (btnOpenExportModal) btnOpenExportModal.disabled = false;
+          return;
+        }
+        if (!res.ok) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= maxConsecutiveErrors) {
+            clearInterval(timer);
+            activePollTimer = null;
+            fullAudiobookProgressCard.classList.add("hidden");
+            if (btnOpenExportModal) btnOpenExportModal.disabled = false;
+          }
+          return;
+        }
+        consecutiveErrors = 0;
         const msg = await res.json();
 
         if (msg.percent !== undefined) {
@@ -843,6 +881,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         if (msg.status === "completed") {
           clearInterval(timer);
+          activePollTimer = null;
           fullAudiobookProgressCard.classList.add("hidden");
           fullAudiobookDownloadCard.classList.remove("hidden");
 
@@ -879,14 +918,14 @@ document.addEventListener("DOMContentLoaded", () => {
               row.className = "flex items-center justify-between py-2 text-stone-800 dark:text-stone-200 gap-2 border-b border-stone-100 dark:border-stone-800/40 last:border-none";
               row.innerHTML = `
                 <div class="flex items-center space-x-2.5 truncate">
-                  <span class="w-5 font-mono text-[11px] text-stone-400 font-bold">${ch.index}.</span>
-                  <span class="truncate font-medium">${ch.title}</span>
+                  <span class="w-5 font-mono text-[11px] text-stone-400 font-bold">${Number(ch.index)}.</span>
+                  <span class="truncate font-medium">${escapeHtml(ch.title)}</span>
                 </div>
                 <div class="flex items-center space-x-2 flex-shrink-0">
-                  <button class="btn-play-ch-track p-1.5 rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300" title="Play Chapter Track" data-url="${ch.url}" data-title="${ch.title}">
+                  <button class="btn-play-ch-track p-1.5 rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300" title="Play Chapter Track" data-url="${escapeHtml(ch.url)}" data-title="${escapeHtml(ch.title)}">
                     <i data-lucide="play" class="w-3.5 h-3.5 fill-current"></i>
                   </button>
-                  <a href="${ch.url}" download class="p-1.5 rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300" title="Download MP3">
+                  <a href="${escapeHtml(ch.url)}" download class="p-1.5 rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300" title="Download MP3">
                     <i data-lucide="download" class="w-3.5 h-3.5"></i>
                   </a>
                 </div>
@@ -922,14 +961,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
         } else if (msg.status === "error") {
           clearInterval(timer);
+          activePollTimer = null;
           alert("Conversion error: " + (msg.message || "Unknown error"));
           fullAudiobookProgressCard.classList.add("hidden");
           if (btnOpenExportModal) btnOpenExportModal.disabled = false;
         }
       } catch (err) {
         console.error("Poll error:", err);
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= maxConsecutiveErrors) {
+          clearInterval(timer);
+          activePollTimer = null;
+          fullAudiobookProgressCard.classList.add("hidden");
+          if (btnOpenExportModal) btnOpenExportModal.disabled = false;
+        }
       }
     }, 1500);
+    activePollTimer = timer;
   }
 
   // -------------------------------------------------------------

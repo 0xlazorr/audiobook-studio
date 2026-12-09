@@ -5,16 +5,19 @@ real-time audio previews, and full audiobook generation & downloads.
 """
 
 import os
+import re
+import time
 import uuid
 import asyncio
 import shutil
+from contextlib import asynccontextmanager
 from enum import Enum
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, FrozenSet, List, Literal, Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class JobStatus(str, Enum):
     """Explicit state machine for audiobook synthesis jobs."""
@@ -23,6 +26,23 @@ class JobStatus(str, Enum):
     FINALIZING = "finalizing"
     COMPLETED = "completed"
     ERROR = "error"
+
+
+ALLOWED_JOB_TRANSITIONS: Dict[JobStatus, FrozenSet[JobStatus]] = {
+    JobStatus.QUEUED: frozenset({JobStatus.PROCESSING, JobStatus.ERROR}),
+    JobStatus.PROCESSING: frozenset({JobStatus.PROCESSING, JobStatus.FINALIZING, JobStatus.ERROR}),
+    JobStatus.FINALIZING: frozenset({JobStatus.COMPLETED, JobStatus.ERROR}),
+    JobStatus.COMPLETED: frozenset(),
+    JobStatus.ERROR: frozenset(),
+}
+
+MAX_IN_MEMORY_BOOKS = 100
+MAX_IN_MEMORY_JOBS = 200
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+VOICE_PATTERN = r"^[A-Za-z0-9\-_]{3,80}$"
+RATE_PATTERN = r"^[+-]\d{1,3}%$"
+PITCH_PATTERN = r"^[+-]\d{1,3}Hz$"
 
 from app.config import (
     BASE_DIR, UPLOADS_DIR, OUTPUTS_DIR, CACHE_DIR,
@@ -35,12 +55,61 @@ from app.audiobook_builder import AudiobookBuilder
 from app.cleanup_service import purge_old_files, periodic_cleanup_loop
 import edge_tts
 
-app = FastAPI(title="Audiobook Studio", version="1.0.0")
+def evict_expired_state() -> None:
+    """Evicts expired or excess entries from in-memory BOOKS and JOBS stores."""
+    cutoff = time.time() - (FILE_RETENTION_HOURS * 3600)
+
+    expired_books = [
+        bid for bid, b in BOOKS.items()
+        if b.get("_created_at", 0.0) < cutoff
+    ]
+    for bid in expired_books:
+        BOOKS.pop(bid, None)
+    while len(BOOKS) > MAX_IN_MEMORY_BOOKS:
+        oldest_bid = next(iter(BOOKS))
+        BOOKS.pop(oldest_bid, None)
+
+    expired_jobs = [
+        jid for jid, j in JOBS.items()
+        if j.get("_created_at", 0.0) < cutoff
+        and j.get("status") in (JobStatus.COMPLETED.value, JobStatus.ERROR.value)
+    ]
+    for jid in expired_jobs:
+        JOBS.pop(jid, None)
+    while len(JOBS) > MAX_IN_MEMORY_JOBS:
+        oldest_jid = next(iter(JOBS))
+        JOBS.pop(oldest_jid, None)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    bg_tasks: List[asyncio.Task] = []
+    bg_tasks.append(asyncio.create_task(_load_voice_catalog()))
+
+    if not os.getenv("VERCEL"):
+        bg_tasks.append(asyncio.create_task(periodic_cleanup_loop(on_cleanup=evict_expired_state)))
+        try:
+            purge_old_files(FILE_RETENTION_HOURS)
+        except Exception:
+            pass
+
+    try:
+        yield
+    finally:
+        for task in bg_tasks:
+            task.cancel()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+
+app = FastAPI(title="Audiobook Studio", version="1.0.0", lifespan=lifespan)
+
+_allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "").strip()
+_allowed_origins = [o.strip() for o in _allowed_origins_env.split(",") if o.strip()] if _allowed_origins_env else ["*"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=_allowed_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -79,20 +148,6 @@ async def _load_voice_catalog():
         print(f"Warning: Failed to fetch online voice catalog: {e}")
 
 
-@app.on_event("startup")
-async def startup_event():
-    # Non-blocking voice catalog background fetch
-    asyncio.create_task(_load_voice_catalog())
-
-    # Only run background disk cleanup loops if not in a serverless environment
-    if not os.getenv("VERCEL"):
-        asyncio.create_task(periodic_cleanup_loop())
-        try:
-            purge_old_files(FILE_RETENTION_HOURS)
-        except Exception:
-            pass
-
-
 @app.get("/api/config")
 async def get_app_config():
     """Returns application settings including retention limits."""
@@ -105,15 +160,31 @@ async def get_app_config():
 async def trigger_cleanup():
     """Manually triggers purging of temporary files older than retention limit."""
     deleted, freed_mb = purge_old_files(FILE_RETENTION_HOURS)
+    evict_expired_state()
     return {"deleted_files": deleted, "freed_mb": freed_mb}
 
 
 async def broadcast_progress(job_id: str, data: Dict[str, Any]):
-    """Sends real-time progress update to connected WebSockets."""
+    """Sends real-time progress update to connected WebSockets with FSM transition validation."""
     if job_id in JOBS:
-        # Don't let late progress callbacks overwrite completed status
-        if JOBS[job_id].get("status") == JobStatus.COMPLETED and data.get("status") != JobStatus.COMPLETED:
+        current_status_raw = JOBS[job_id].get("status", JobStatus.QUEUED.value)
+        try:
+            current_status = JobStatus(current_status_raw)
+        except ValueError:
+            current_status = JobStatus.ERROR
+
+        if "status" in data:
+            try:
+                next_status = JobStatus(data["status"])
+            except ValueError:
+                return
+            if next_status not in ALLOWED_JOB_TRANSITIONS.get(current_status, frozenset()):
+                return
+            data = {**data, "status": next_status.value}
+        elif current_status in (JobStatus.COMPLETED, JobStatus.ERROR):
+            # Terminal states reject late non-status progress updates
             return
+
         JOBS[job_id].update(data)
     if job_id in ACTIVE_WEBSOCKETS:
         for ws in list(ACTIVE_WEBSOCKETS[job_id]):
@@ -124,6 +195,8 @@ async def broadcast_progress(job_id: str, data: Dict[str, Any]):
                     ACTIVE_WEBSOCKETS[job_id].remove(ws)
                 except ValueError:
                     pass
+        if not ACTIVE_WEBSOCKETS.get(job_id):
+            ACTIVE_WEBSOCKETS.pop(job_id, None)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -159,23 +232,45 @@ async def upload_pdf(file: UploadFile = File(...)):
 
     book_id = str(uuid.uuid4())
     upload_path = os.path.join(UPLOADS_DIR, f"{book_id}{ext}")
-
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_SIZE_MB * 1024 * 1024:
-        raise HTTPException(status_code=400, detail=f"File exceeds maximum size of {MAX_UPLOAD_SIZE_MB}MB.")
-
-    with open(upload_path, "wb") as f:
-        f.write(content)
+    max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    total_bytes = 0
 
     try:
-        book_data = PDFProcessor.extract_document(upload_path, original_filename=file.filename)
+        with open(upload_path, "wb") as f:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"File exceeds maximum size of {MAX_UPLOAD_SIZE_MB}MB."
+                    )
+                f.write(chunk)
+    except HTTPException:
+        if os.path.exists(upload_path):
+            os.remove(upload_path)
+        raise
+
+    try:
+        book_data = await asyncio.to_thread(
+            PDFProcessor.extract_document, upload_path, original_filename=file.filename
+        )
         book_data["book_id"] = book_id
         book_data["original_filename"] = file.filename
         book_data["file_path"] = upload_path
+        book_data["_created_at"] = time.time()
+        evict_expired_state()
         BOOKS[book_id] = book_data
 
-        return book_data
+        return {k: v for k, v in book_data.items() if not k.startswith("_")}
     except Exception as e:
+        if os.path.exists(upload_path):
+            try:
+                os.remove(upload_path)
+            except OSError:
+                pass
         raise HTTPException(status_code=500, detail=f"Failed to process document: {str(e)}")
 
 
@@ -183,10 +278,10 @@ async def upload_pdf(file: UploadFile = File(...)):
 
 
 class PreviewVoiceRequest(BaseModel):
-    voice: str
-    rate: str = "+0%"
-    pitch: str = "+0Hz"
-    sample_text: Optional[str] = None
+    voice: str = Field(..., pattern=VOICE_PATTERN)
+    rate: str = Field(default="+0%", pattern=RATE_PATTERN)
+    pitch: str = Field(default="+0Hz", pattern=PITCH_PATTERN)
+    sample_text: Optional[str] = Field(default=None, max_length=2000)
 
 
 @app.post("/api/preview-voice")
@@ -217,11 +312,11 @@ async def preview_voice(req: PreviewVoiceRequest):
 
 class PreviewChapterRequest(BaseModel):
     book_id: str
-    chapter_index: int
-    voice: str
-    rate: str = "+0%"
-    pitch: str = "+0Hz"
-    custom_text: Optional[str] = None
+    chapter_index: int = Field(..., ge=1)
+    voice: str = Field(..., pattern=VOICE_PATTERN)
+    rate: str = Field(default="+0%", pattern=RATE_PATTERN)
+    pitch: str = Field(default="+0Hz", pattern=PITCH_PATTERN)
+    custom_text: Optional[str] = Field(default=None, max_length=5000)
 
 
 @app.post("/api/preview-chapter")
@@ -259,18 +354,21 @@ async def preview_chapter(req: PreviewChapterRequest):
 
 class GenerateAudiobookRequest(BaseModel):
     book_id: str
-    voice: str
-    rate: str = "+0%"
-    pitch: str = "+0Hz"
-    title: Optional[str] = None
-    author: Optional[str] = None
+    voice: str = Field(..., pattern=VOICE_PATTERN)
+    rate: str = Field(default="+0%", pattern=RATE_PATTERN)
+    pitch: str = Field(default="+0Hz", pattern=PITCH_PATTERN)
+    title: Optional[str] = Field(default=None, max_length=200)
+    author: Optional[str] = Field(default=None, max_length=200)
     selected_chapters: Optional[List[int]] = None
-    format_preference: Optional[str] = "both"  # "single", "playlist", or "both"
+    format_preference: Literal["single", "playlist", "both"] = "both"
 
 
 async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
     """Background task to synthesize requested chapters and generate single MP3, playlist ZIP, or both."""
-    book = BOOKS[req.book_id]
+    book = BOOKS.get(req.book_id)
+    if not book:
+        await broadcast_progress(job_id, {"status": JobStatus.ERROR.value, "message": "Book no longer available."})
+        return
     book_title = req.title or book.get("title", "Audiobook")
     author = req.author or book.get("author", "Unknown Author")
     format_pref = req.format_preference or "both"
@@ -304,7 +402,7 @@ async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
             "message": f"Synthesizing Chapter {i + 1} of {total_chapters}: {ch_title}"
         })
 
-        safe_ch_title = "".join(c for c in ch_title if c.isalnum() or c in (" ", "-", "_"))[:30].strip()
+        safe_ch_title = "".join(c for c in ch_title if c.isalnum() or c in (" ", "-", "_"))[:30].strip() or f"ch_{ch_idx:02d}"
         ch_output_file = os.path.join(job_output_dir, f"chapter_{ch_idx:02d}_{safe_ch_title}.mp3")
 
         def progress_cb(pct, msg):
@@ -345,7 +443,7 @@ async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
         "message": "Packaging audiobook files according to your preference..."
     })
 
-    safe_book_title = "".join(c for c in book_title if c.isalnum() or c in (" ", "-", "_")).strip()
+    safe_book_title = "".join(c for c in book_title if c.isalnum() or c in (" ", "-", "_")).strip() or "Audiobook"
     master_mp3_path = os.path.join(job_output_dir, f"{safe_book_title}_Full_Audiobook.mp3")
     zip_path = os.path.join(job_output_dir, f"{safe_book_title}_Chapters_Bundle.zip")
 
@@ -356,12 +454,24 @@ async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
         # 1. Merge into single master MP3 if requested
         if format_pref in ("single", "both"):
             chapter_paths = [ch["path"] for ch in synthesized_chapters]
-            AudiobookBuilder.merge_chapters(chapter_paths, master_mp3_path, title=book_title, author=author)
+            await asyncio.to_thread(
+                AudiobookBuilder.merge_chapters,
+                chapter_paths,
+                master_mp3_path,
+                title=book_title,
+                author=author,
+            )
             master_mp3_url = f"/outputs/{job_id}/{os.path.basename(master_mp3_path)}"
 
         # 2. Package into chapter playlist ZIP (M3U + M3U8) if requested
         if format_pref in ("playlist", "both"):
-            AudiobookBuilder.create_zip_package(synthesized_chapters, zip_path, book_title=book_title, author=author)
+            await asyncio.to_thread(
+                AudiobookBuilder.create_zip_package,
+                synthesized_chapters,
+                zip_path,
+                book_title=book_title,
+                author=author,
+            )
             zip_url = f"/outputs/{job_id}/{os.path.basename(zip_path)}"
 
         result_data = {
@@ -390,6 +500,7 @@ async def generate_audiobook(req: GenerateAudiobookRequest, background_tasks: Ba
     if req.book_id not in BOOKS:
         raise HTTPException(status_code=404, detail="Book not found.")
 
+    evict_expired_state()
     job_id = str(uuid.uuid4())
     JOBS[job_id] = {
         "job_id": job_id,
@@ -397,7 +508,8 @@ async def generate_audiobook(req: GenerateAudiobookRequest, background_tasks: Ba
         "status": JobStatus.QUEUED.value,
         "percent": 0,
         "message": "Starting conversion...",
-        "created_at": str(asyncio.get_event_loop().time())
+        "created_at": str(time.time()),
+        "_created_at": time.time(),
     }
 
     background_tasks.add_task(run_audiobook_synthesis, job_id, req)
@@ -409,7 +521,7 @@ async def get_audiobook_status(job_id: str):
     """Polls status for a generation job."""
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail="Job not found.")
-    return JOBS[job_id]
+    return {k: v for k, v in JOBS[job_id].items() if not k.startswith("_")}
 
 
 @app.websocket("/ws/progress/{job_id}")
@@ -420,16 +532,23 @@ async def websocket_endpoint(websocket: WebSocket, job_id: str):
         ACTIVE_WEBSOCKETS[job_id] = []
     ACTIVE_WEBSOCKETS[job_id].append(websocket)
 
-    # Send current state if available
-    if job_id in JOBS:
-        await websocket.send_json(JOBS[job_id])
-
     try:
+        # Send current state if available
+        if job_id in JOBS:
+            await websocket.send_json({k: v for k, v in JOBS[job_id].items() if not k.startswith("_")})
+
         while True:
             await websocket.receive_text()
-    except WebSocketDisconnect:
-        if job_id in ACTIVE_WEBSOCKETS and websocket in ACTIVE_WEBSOCKETS[job_id]:
-            ACTIVE_WEBSOCKETS[job_id].remove(websocket)
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        if job_id in ACTIVE_WEBSOCKETS:
+            try:
+                ACTIVE_WEBSOCKETS[job_id].remove(websocket)
+            except ValueError:
+                pass
+            if not ACTIVE_WEBSOCKETS[job_id]:
+                ACTIVE_WEBSOCKETS.pop(job_id, None)
 
 
 if __name__ == "__main__":

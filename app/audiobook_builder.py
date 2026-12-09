@@ -89,13 +89,14 @@ class AudiobookBuilder:
             try:
                 with open(list_txt_path, "w", encoding="utf-8") as f:
                     for cf in chapter_files:
-                        f.write(f"file '{cf}'\n")
+                        escaped_cf = cf.replace("'", "'\\''")
+                        f.write(f"file '{escaped_cf}'\n")
 
                 cmd = [
                     "ffmpeg", "-y", "-f", "concat", "-safe", "0",
                     "-i", list_txt_path, "-c", "copy", output_file
                 ]
-                res = subprocess.run(cmd, capture_output=True, text=True)
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
                 if res.returncode != 0:
                     AudiobookBuilder._merge_chapters_python(chapter_files, output_file)
             except Exception:
@@ -141,7 +142,9 @@ class AudiobookBuilder:
                 title = ch["title"]
                 arcname = f"{index:02d} - {title}.mp3"
                 # Sanitize filename
-                arcname = "".join(c for c in arcname if c.isalnum() or c in (" ", "-", "_", ".")).strip()
+                arcname = "".join(c for c in arcname if c.isalnum() or c in (" ", "-", "_", ".")).strip().strip(".")
+                if not arcname or not arcname.endswith(".mp3"):
+                    arcname = f"{index:02d}_chapter.mp3"
 
                 # Get audio length in seconds if possible
                 duration_sec = -1
@@ -166,7 +169,7 @@ class AudiobookBuilder:
                 m3u_lines.append(f"#EXTINF:{duration_sec},{book_title} - Chapter {index}: {title}\n{arcname}\n")
 
             playlist_content = "".join(m3u_lines)
-            safe_title = "".join(c for c in book_title if c.isalnum() or c in (" ", "-", "_")).strip()
+            safe_title = "".join(c for c in book_title if c.isalnum() or c in (" ", "-", "_")).strip() or "Audiobook"
 
             # Write standard M3U playlist
             zip_f.writestr(f"{safe_title}.m3u", playlist_content.encode("latin-1", errors="replace"))
