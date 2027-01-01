@@ -114,6 +114,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
+_BG_PROGRESS_TASKS: set = set()
+
 # Mount static files
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 app.mount("/outputs", StaticFiles(directory=OUTPUTS_DIR), name="outputs")
@@ -259,7 +271,7 @@ async def upload_pdf(file: UploadFile = File(...)):
         )
         book_data["book_id"] = book_id
         book_data["original_filename"] = file.filename
-        book_data["file_path"] = upload_path
+        book_data["_file_path"] = upload_path
         book_data["_created_at"] = time.time()
         evict_expired_state()
         BOOKS[book_id] = book_data
@@ -406,10 +418,15 @@ async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
         ch_output_file = os.path.join(job_output_dir, f"chapter_{ch_idx:02d}_{safe_ch_title}.mp3")
 
         def progress_cb(pct, msg):
-            asyncio.create_task(broadcast_progress(job_id, {
-                "chapter_progress": pct,
-                "message": msg
-            }))
+            try:
+                task = asyncio.create_task(broadcast_progress(job_id, {
+                    "chapter_progress": pct,
+                    "message": msg
+                }))
+                _BG_PROGRESS_TASKS.add(task)
+                task.add_done_callback(_BG_PROGRESS_TASKS.discard)
+            except RuntimeError:
+                pass
 
         try:
             await tts_engine.synthesize_chapter(
@@ -474,6 +491,10 @@ async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
             )
             zip_url = f"/outputs/{job_id}/{os.path.basename(zip_path)}"
 
+        public_chapters = [
+            {k: v for k, v in ch.items() if k != "path"}
+            for ch in synthesized_chapters
+        ]
         result_data = {
             "status": JobStatus.COMPLETED.value,
             "percent": 100,
@@ -481,7 +502,7 @@ async def run_audiobook_synthesis(job_id: str, req: GenerateAudiobookRequest):
             "format_preference": format_pref,
             "master_mp3_url": master_mp3_url,
             "zip_url": zip_url,
-            "chapters": synthesized_chapters,
+            "chapters": public_chapters,
             "book_title": book_title,
             "author": author
         }
